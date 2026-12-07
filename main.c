@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -47,6 +48,7 @@ static struct conn *conn_alloc(int fd, int outgoing, uint32_t peer_id)
             c->peer_id = peer_id;
             c->name[0] = '\0';
             c->rlen = 0;
+            c->rx_fp = NULL;
             return c;
         }
     }
@@ -69,6 +71,12 @@ static void conn_close(struct conn *c, int announce)
         return;
     close(c->fd);
     c->fd = -1;
+    if (c->rx_fp) {                        /* connection lost mid-file */
+        fclose(c->rx_fp);
+        c->rx_fp = NULL;
+        printf("*** file %s is incomplete (%llu bytes missing)\n",
+               c->rx_path, c->rx_left);
+    }
     if (announce && c->hello_done && !has_other_conn(c))
         printf("*** %s left the chat\n", c->name);
 }
@@ -175,6 +183,65 @@ static void handle_hello(struct conn *c, const char *payload)
     printf("*** %s joined the chat\n", c->name);
 }
 
+/* ------------------------------------------------------------------ */
+/*  receiving files                                                    */
+/* ------------------------------------------------------------------ */
+
+static void file_finish(struct conn *c)
+{
+    fclose(c->rx_fp);
+    c->rx_fp = NULL;
+    printf("*** received file from %s: %s (%llu bytes)\n",
+           c->name, c->rx_path, c->rx_size);
+}
+
+/* FILE_START payload: "<size> <file name>" */
+static void handle_file_start(struct conn *c, const char *payload)
+{
+    unsigned long long size;
+    char name[FILE_NAME_MAX + 1];
+
+    if (c->rx_fp)                          /* previous file never finished */
+        fclose(c->rx_fp);
+    c->rx_fp = NULL;
+
+    if (sscanf(payload, "%llu %200[^\n]", &size, name) != 2)
+        return;
+    /* never trust a file name from the network: no folders, no ".." */
+    if (strchr(name, '/') || strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
+        printf("*** rejected file with bad name from %s\n", c->name);
+        return;
+    }
+
+    char dir[NAME_MAX_LEN + 16];
+    snprintf(dir, sizeof dir, "received-%s", my_name);
+    mkdir(dir, 0755);                      /* fails harmlessly if it exists */
+    snprintf(c->rx_path, sizeof c->rx_path, "%s/%s", dir, name);
+
+    c->rx_fp = fopen(c->rx_path, "wb");
+    if (!c->rx_fp) {
+        perror(c->rx_path);
+        return;
+    }
+    c->rx_size = size;
+    c->rx_left = size;
+    printf("*** %s is sending you %s (%llu bytes) ...\n", c->name, name, size);
+    if (size == 0)
+        file_finish(c);
+}
+
+static void handle_file_data(struct conn *c, const char *data, size_t len)
+{
+    if (!c->rx_fp)
+        return;                            /* no FILE_START before - ignore */
+    if (len > c->rx_left)
+        len = (size_t)c->rx_left;
+    fwrite(data, 1, len, c->rx_fp);
+    c->rx_left -= len;
+    if (c->rx_left == 0)
+        file_finish(c);
+}
+
 static void handle_conn(struct conn *c)
 {
     ssize_t r = conn_fill(c);
@@ -193,8 +260,14 @@ static void handle_conn(struct conn *c)
             handle_hello(c, payload);
             if (c->fd < 0)
                 return;
-        } else if (type == FRAME_TEXT && c->hello_done) {
+        } else if (!c->hello_done) {
+            continue;                      /* nothing allowed before HELLO */
+        } else if (type == FRAME_TEXT) {
             printf("[%s] %s\n", c->name, payload);
+        } else if (type == FRAME_FILE_START) {
+            handle_file_start(c, payload);
+        } else if (type == FRAME_FILE_DATA) {
+            handle_file_data(c, payload, len);
         }
     }
     if (k < 0) {
@@ -221,6 +294,65 @@ static void send_text_to_all(const char *text)
     }
     if (sent == 0)
         printf("*** nobody is connected. Use /list and /connect <n>\n");
+}
+
+/* /send <path>: send a file to everyone in the chat room */
+static void cmd_send(const char *path)
+{
+    struct stat st;
+    if (stat(path, &st) < 0 || !S_ISREG(st.st_mode)) {
+        printf("*** cannot send '%s': not a readable file\n", path);
+        return;
+    }
+    FILE *f = fopen(path, "rb");
+    if (!f) {
+        perror(path);
+        return;
+    }
+
+    const char *base = strrchr(path, '/');  /* send only the file name */
+    base = base ? base + 1 : path;
+    if (strlen(base) > FILE_NAME_MAX) {
+        printf("*** file name too long\n");
+        fclose(f);
+        return;
+    }
+
+    /* 1. announce the file to every connected user */
+    char hdr[FILE_NAME_MAX + 32];
+    int n = snprintf(hdr, sizeof hdr, "%llu %s",
+                     (unsigned long long)st.st_size, base);
+    int receivers = 0;
+    for (int i = 0; i < MAX_CONNS; i++) {
+        struct conn *c = &conns[i];
+        if (c->fd < 0 || !c->hello_done)
+            continue;
+        if (send_frame(c->fd, FRAME_FILE_START, hdr, (size_t)n, key) < 0)
+            conn_close(c, 1);
+        else
+            receivers++;
+    }
+    if (receivers == 0) {
+        printf("*** nobody is connected. Use /list and /connect <n>\n");
+        fclose(f);
+        return;
+    }
+
+    /* 2. send the content in pieces of MAX_PAYLOAD bytes */
+    uint8_t chunk[MAX_PAYLOAD];
+    size_t got;
+    while ((got = fread(chunk, 1, sizeof chunk, f)) > 0) {
+        for (int i = 0; i < MAX_CONNS; i++) {
+            struct conn *c = &conns[i];
+            if (c->fd < 0 || !c->hello_done)
+                continue;
+            if (send_frame(c->fd, FRAME_FILE_DATA, chunk, got, key) < 0)
+                conn_close(c, 1);
+        }
+    }
+    fclose(f);
+    printf("*** sent %s (%llu bytes) to %d user(s)\n", base,
+           (unsigned long long)st.st_size, receivers);
 }
 
 static void cmd_list(void)
@@ -286,6 +418,7 @@ static void print_help(void)
            "  /connect <n>    connect to user number n (or by name)\n"
            "  /all            connect to everyone found (group chat)\n"
            "  /who            show who is in your chat room\n"
+           "  /send <file>    send a file to everyone in your chat room\n"
            "  /help           this help\n"
            "  /quit           exit\n"
            "Anything else is sent as a message to everyone you are connected to.\n");
@@ -312,6 +445,8 @@ static int handle_line(char *line)
         print_help();
     else if (strncmp(line, "/connect ", 9) == 0)
         cmd_connect(line + 9);
+    else if (strncmp(line, "/send ", 6) == 0)
+        cmd_send(line + 6);
     else if (line[0] == '/')
         printf("*** unknown command, try /help\n");
     else

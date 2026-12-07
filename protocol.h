@@ -38,8 +38,14 @@
 #define NONCE_LEN        12
 
 enum frame_type {
-    FRAME_HELLO = 1, /* payload: "<id> <name>"  first frame on every connection */
-    FRAME_TEXT  = 2  /* payload: chat message text                           */
+    FRAME_HELLO      = 1, /* payload: "<id> <name>"  first frame on every connection */
+    FRAME_TEXT       = 2, /* payload: chat message text                           */
+    FRAME_FILE_START = 3, /* payload: "<size> <file name>"  a file follows        */
+    FRAME_FILE_DATA  = 4  /* payload: next piece of the file (up to MAX_PAYLOAD)  */
 };
+
+/* File transfer: one FILE_START, then FILE_DATA frames until <size> bytes
+ * have arrived. The receiver saves the file to received-<its name>/.      */
+#define FILE_NAME_MAX 200
 
 #endif

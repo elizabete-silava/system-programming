@@ -3,7 +3,8 @@
 Two or more copies of the program find each other on the local network with
 **UDP broadcast** (no server) and then talk **directly over TCP**. Every
 message is **encrypted with ChaCha20**. Three or more users can be in one
-**group chat** (each program has its own TCP connection to every other one).
+**group chat** (each program has its own TCP connection to every other one),
+and users can **send files** (`/send <file>`).
 
 ## Build and run
 
@@ -29,6 +30,7 @@ hello Bob!
 | `/connect <n>`   | open a TCP connection to user `n` (or by name)      |
 | `/all`           | connect to every user found (group chat)            |
 | `/who`           | who is in your chat room                            |
+| `/send <file>`   | send a file to everybody in your chat room          |
 | `/quit`          | exit (Ctrl+D also works)                            |
 | any other text   | sent to everybody you are connected to              |
 
@@ -65,7 +67,8 @@ for 7 seconds is removed. No server is involved.
 
 ```
 offset size  field
-0      1     type     1 = HELLO ("<id> <name>"), 2 = TEXT (message)
+0      1     type     1 = HELLO ("<id> <name>"), 2 = TEXT (message),
+                      3 = FILE_START ("<size> <file name>"), 4 = FILE_DATA
 1      4     length   payload length, network byte order (htonl)
 5      12    nonce    random bytes, new for every frame
 17     N     payload  ChaCha20(key, nonce) XOR plaintext
@@ -112,6 +115,22 @@ Nothing blocks for long, so no threads are needed.
   connections between them. On HELLO both sides keep the connection that was
   opened by the program with the **smaller id**, and close the other one, so
   both make the same choice.
+
+## Sending files
+
+`/send photo.jpg` (in `cmd_send()`):
+
+1. `stat()` gets the file size; a `FILE_START` frame with `"<size> photo.jpg"`
+   goes to every connected user.
+2. The file is read with `fread()` in pieces of 4096 bytes; each piece is a
+   `FILE_DATA` frame (encrypted like every frame).
+
+The receiver (`handle_file_start()` / `handle_file_data()`) creates the
+folder `received-<its own name>/`, opens the file and writes every
+`FILE_DATA` payload into it until `<size>` bytes have arrived, then prints
+`received file ...`. File names with `/` or `..` are rejected so a peer
+cannot write outside that folder. The files are byte-for-byte identical:
+`sha256sum photo.jpg received-Bob/photo.jpg` prints the same hash.
 
 ## Encryption
 

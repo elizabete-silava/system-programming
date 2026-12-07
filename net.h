@@ -7,6 +7,7 @@
 #include <netinet/in.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <sys/types.h>
 
 #include "protocol.h"
@@ -19,6 +20,12 @@ struct conn {
     char name[NAME_MAX_LEN + 1];
     uint8_t rbuf[FRAME_HEADER_LEN + MAX_PAYLOAD]; /* bytes not yet parsed   */
     size_t rlen;
+
+    /* file being received on this connection */
+    FILE *rx_fp;                  /* NULL = no file in progress             */
+    unsigned long long rx_left;   /* bytes still expected                   */
+    unsigned long long rx_size;   /* total size                             */
+    char rx_path[FILE_NAME_MAX + NAME_MAX_LEN + 32];
 };
 
 /* Create a listening TCP socket on a free port; port is returned in *port. */
